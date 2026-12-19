@@ -1,0 +1,1079 @@
+/*
+ * ttf_renderer.c - small, dependency-free TrueType renderer
+ *
+ * C11 + C standard library + libm only.
+ * Supports TrueType-outline fonts (.ttf: cmap, head, hhea, hmtx,
+ * maxp, loca, glyf; optional classic kern format 0).
+ * Does not support CFF/OpenType outlines, hinting, color fonts or variation fonts.
+ *
+ * Framebuffer format: 32-bit 0xAARRGGBB pixels, normally opaque.
+ */
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include "ttf_renderer.h"
+
+#ifndef TTF_PI
+#define TTF_PI 3.14159265358979323846
+#endif
+
+/* ---------------------------- TTF internals ---------------------------- */
+
+typedef struct {
+    uint32_t off, len;
+} Table;
+
+typedef struct {
+    float x, y;
+} Point;
+
+typedef struct {
+    Point *points;
+    uint8_t *on_curve;
+    uint32_t *ends;         /* absolute point indices, one per contour */
+    size_t point_count, point_cap;
+    size_t contour_count, contour_cap;
+} Outline;
+
+typedef struct {
+    float x0, y0, x1, y1;
+} Edge;
+
+typedef struct {
+    Edge *v;
+    size_t count, cap;
+} EdgeList;
+
+typedef struct {
+    float x;
+    int winding;
+} Hit;
+
+typedef struct {
+    uint8_t *pixels;
+    int width, height;
+    int left, top;          /* relative to pen x and baseline */
+    int advance;
+    int ready;
+} GlyphCache;
+
+typedef struct {
+    unsigned char *data;
+    size_t size;
+
+    Table head, maxp, hhea, hmtx, loca, glyf, cmap, kern;
+    uint16_t units_per_em;
+    uint16_t num_glyphs;
+    uint16_t num_hmetrics;
+    int16_t ascender, descender, line_gap;
+    int16_t loca_format;
+    float scale;
+    int ascent_px, line_height_px;
+
+    uint32_t cmap4, cmap4_len;
+    uint32_t cmap12, cmap12_len;
+
+    GlyphCache *cache;
+} Font;
+
+static uint16_t rd16(const unsigned char *p)
+{
+    return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+static int16_t rds16(const unsigned char *p)
+{
+    return (int16_t)rd16(p);
+}
+
+static uint32_t rd32(const unsigned char *p)
+{
+    return ((uint32_t)p[0] << 24) |
+           ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8)  |
+           (uint32_t)p[3];
+}
+
+static int range_ok(const Font *f, uint32_t off, uint32_t len)
+{
+    return off <= f->size && (size_t)len <= f->size - off;
+}
+
+static Table find_table(const Font *f, uint32_t tag)
+{
+    Table none = {0, 0};
+    if (!range_ok(f, 0, 12)) return none;
+
+    uint16_t n = rd16(f->data + 4);
+    if (!range_ok(f, 12, (uint32_t)n * 16)) return none;
+
+    for (uint16_t i = 0; i < n; ++i) {
+        const unsigned char *r = f->data + 12 + (uint32_t)i * 16;
+        if (rd32(r) == tag) {
+            Table t = { rd32(r + 8), rd32(r + 12) };
+            if (range_ok(f, t.off, t.len)) return t;
+            return none;
+        }
+    }
+    return none;
+}
+
+static void outline_free(Outline *o)
+{
+    free(o->points);
+    free(o->on_curve);
+    free(o->ends);
+    memset(o, 0, sizeof(*o));
+}
+
+static int reserve_points(Outline *o, size_t needed)
+{
+    if (needed <= o->point_cap) return 1;
+    if (needed > 1000000) return 0;
+    size_t cap = o->point_cap ? o->point_cap : 32;
+    while (cap < needed) {
+        if (cap > 500000) { cap = needed; break; }
+        cap *= 2;
+    }
+    Point *p = (Point *)realloc(o->points, cap * sizeof(*p));
+    if (!p) return 0;
+    o->points = p;
+    uint8_t *on = (uint8_t *)realloc(o->on_curve, cap * sizeof(*on));
+    if (!on) return 0;
+    o->on_curve = on;
+    o->point_cap = cap;
+    return 1;
+}
+
+static int reserve_ends(Outline *o, size_t needed)
+{
+    if (needed <= o->contour_cap) return 1;
+    if (needed > 100000) return 0;
+    size_t cap = o->contour_cap ? o->contour_cap : 8;
+    while (cap < needed) cap *= 2;
+    uint32_t *p = (uint32_t *)realloc(o->ends, cap * sizeof(*p));
+    if (!p) return 0;
+    o->ends = p;
+    o->contour_cap = cap;
+    return 1;
+}
+
+static int edge_add(EdgeList *e, Point a, Point b)
+{
+    if (fabsf(a.x - b.x) < 0.00001f &&
+        fabsf(a.y - b.y) < 0.00001f)
+        return 1;
+
+    if (e->count == e->cap) {
+        size_t cap = e->cap ? e->cap * 2 : 64;
+        if (cap > 2000000) return 0;
+        Edge *p = (Edge *)realloc(e->v, cap * sizeof(*p));
+        if (!p) return 0;
+        e->v = p;
+        e->cap = cap;
+    }
+    e->v[e->count++] = (Edge){a.x, a.y, b.x, b.y};
+    return 1;
+}
+
+static Point midpoint(Point a, Point b)
+{
+    Point p = {(a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f};
+    return p;
+}
+
+static int flatten_quad(EdgeList *edges, Point a, Point c, Point b, int depth)
+{
+    float dx = b.x - a.x;
+    float dy = b.y - a.y;
+    float cross = (c.x - a.x) * dy - (c.y - a.y) * dx;
+    float len2 = dx * dx + dy * dy;
+
+    /* About 0.20 pixel maximum deviation from the chord. */
+    if (depth >= 10 ||
+        (len2 > 0.0001f ? cross * cross <= 0.04f * len2
+                        : (c.x-a.x)*(c.x-a.x) + (c.y-a.y)*(c.y-a.y) <= 0.04f))
+        return edge_add(edges, a, b);
+
+    Point ac = midpoint(a, c);
+    Point cb = midpoint(c, b);
+    Point m = midpoint(ac, cb);
+    return flatten_quad(edges, a, ac, m, depth + 1) &&
+           flatten_quad(edges, m, cb, b, depth + 1);
+}
+
+static Point scaled_point(const Font *f, Point p)
+{
+    Point q = {p.x * f->scale, -p.y * f->scale};
+    return q;
+}
+
+static int outline_to_edges(const Font *f, const Outline *o, EdgeList *edges)
+{
+    size_t first = 0;
+    for (size_t ci = 0; ci < o->contour_count; ++ci) {
+        size_t last = o->ends[ci];
+        if (last < first || last >= o->point_count) return 0;
+
+        Point p_first = o->points[first];
+        Point p_last  = o->points[last];
+        Point start;
+        size_t i;
+
+        if (o->on_curve[first]) {
+            start = p_first;
+            i = first + 1;
+        } else if (o->on_curve[last]) {
+            start = p_last;
+            i = first;
+        } else {
+            start = midpoint(p_last, p_first);
+            i = first;
+        }
+
+        Point current = start;
+        while (i <= last) {
+            Point p = o->points[i];
+            if (o->on_curve[i]) {
+                if (!edge_add(edges, scaled_point(f, current),
+                              scaled_point(f, p))) return 0;
+                current = p;
+                ++i;
+            } else {
+                if (i == last) {
+                    if (!flatten_quad(edges,
+                            scaled_point(f, current),
+                            scaled_point(f, p),
+                            scaled_point(f, start), 0)) return 0;
+                    current = start;
+                    ++i;
+                } else {
+                    Point next = o->points[i + 1];
+                    if (o->on_curve[i + 1]) {
+                        if (!flatten_quad(edges,
+                                scaled_point(f, current),
+                                scaled_point(f, p),
+                                scaled_point(f, next), 0)) return 0;
+                        current = next;
+                        i += 2;
+                    } else {
+                        Point implied = midpoint(p, next);
+                        if (!flatten_quad(edges,
+                                scaled_point(f, current),
+                                scaled_point(f, p),
+                                scaled_point(f, implied), 0)) return 0;
+                        current = implied;
+                        ++i;
+                    }
+                }
+            }
+        }
+
+        if (fabsf(current.x - start.x) > 0.00001f ||
+            fabsf(current.y - start.y) > 0.00001f) {
+            if (!edge_add(edges, scaled_point(f, current),
+                          scaled_point(f, start))) return 0;
+        }
+        first = last + 1;
+    }
+    return 1;
+}
+
+/* --------------------------- glyf / loca ------------------------------- */
+
+static int glyph_range(const Font *f, uint16_t glyph,
+                       uint32_t *start, uint32_t *end)
+{
+    if (glyph >= f->num_glyphs || !f->loca.len || !f->glyf.len)
+        return 0;
+
+    uint32_t a, b;
+    if (f->loca_format == 0) {
+        uint32_t pos = f->loca.off + (uint32_t)glyph * 2;
+        if (!range_ok(f, pos, 4)) return 0;
+        a = (uint32_t)rd16(f->data + pos) * 2;
+        b = (uint32_t)rd16(f->data + pos + 2) * 2;
+    } else {
+        uint32_t pos = f->loca.off + (uint32_t)glyph * 4;
+        if (!range_ok(f, pos, 8)) return 0;
+        a = rd32(f->data + pos);
+        b = rd32(f->data + pos + 4);
+    }
+    if (a > b || b > f->glyf.len) return 0;
+    *start = f->glyf.off + a;
+    *end = f->glyf.off + b;
+    return range_ok(f, *start, b - a);
+}
+
+static int load_outline(Font *f, uint16_t glyph, Outline *out, int depth)
+{
+    if (depth > 16) return 0;
+
+    uint32_t begin, end;
+    if (!glyph_range(f, glyph, &begin, &end)) return 0;
+    if (begin == end) return 1; /* empty glyph */
+    if (end - begin < 10) return 0;
+
+    const unsigned char *g = f->data + begin;
+    int16_t contours = rds16(g);
+    size_t pos = 10;
+
+    if (contours >= 0) {
+        if (contours > 4096 || !range_ok(f, begin, (uint32_t)(10 + contours * 2 + 2)))
+            return 0;
+
+        uint16_t *ends = NULL;
+        if (contours) {
+            ends = (uint16_t *)malloc((size_t)contours * sizeof(*ends));
+            if (!ends) return 0;
+            for (int i = 0; i < contours; ++i) {
+                if (begin + pos + 2 > end) { free(ends); return 0; }
+                ends[i] = rd16(f->data + begin + pos);
+                pos += 2;
+                if (i && ends[i] <= ends[i-1]) { free(ends); return 0; }
+            }
+        }
+
+        if (begin + pos + 2 > end) { free(ends); return 0; }
+        uint16_t instruction_len = rd16(f->data + begin + pos);
+        pos += 2;
+        if (begin + pos + instruction_len > end) { free(ends); return 0; }
+        pos += instruction_len;
+
+        size_t npoints = contours ? (size_t)ends[contours - 1] + 1 : 0;
+        if (npoints > 100000 || !reserve_points(out, out->point_count + npoints) ||
+            !reserve_ends(out, out->contour_count + (size_t)contours)) {
+            free(ends); return 0;
+        }
+
+        uint8_t *flags = npoints ? (uint8_t *)malloc(npoints) : NULL;
+        if (npoints && !flags) { free(ends); return 0; }
+
+        size_t fp = 0;
+        while (fp < npoints) {
+            if (begin + pos >= end) { free(flags); free(ends); return 0; }
+            uint8_t flag = f->data[begin + pos++];
+            flags[fp++] = flag;
+            if (flag & 0x08) {
+                if (begin + pos >= end) { free(flags); free(ends); return 0; }
+                uint8_t repeat = f->data[begin + pos++];
+                if (fp + repeat > npoints) { free(flags); free(ends); return 0; }
+                while (repeat--) flags[fp++] = flag;
+            }
+        }
+
+        size_t base = out->point_count;
+        int32_t coord = 0;
+        for (size_t i = 0; i < npoints; ++i) {
+            int32_t delta;
+            uint8_t flag = flags[i];
+            if (flag & 0x02) {
+                if (begin + pos >= end) { free(flags); free(ends); return 0; }
+                delta = f->data[begin + pos++];
+                if (!(flag & 0x10)) delta = -delta;
+            } else if (flag & 0x10) {
+                delta = 0;
+            } else {
+                if (begin + pos + 2 > end) { free(flags); free(ends); return 0; }
+                delta = rds16(f->data + begin + pos);
+                pos += 2;
+            }
+            coord += delta;
+            out->points[base + i].x = (float)coord;
+            out->on_curve[base + i] = (uint8_t)(flag & 1);
+        }
+
+        coord = 0;
+        for (size_t i = 0; i < npoints; ++i) {
+            int32_t delta;
+            uint8_t flag = flags[i];
+            if (flag & 0x04) {
+                if (begin + pos >= end) { free(flags); free(ends); return 0; }
+                delta = f->data[begin + pos++];
+                if (!(flag & 0x20)) delta = -delta;
+            } else if (flag & 0x20) {
+                delta = 0;
+            } else {
+                if (begin + pos + 2 > end) { free(flags); free(ends); return 0; }
+                delta = rds16(f->data + begin + pos);
+                pos += 2;
+            }
+            coord += delta;
+            out->points[base + i].y = (float)coord;
+        }
+
+        for (int i = 0; i < contours; ++i)
+            out->ends[out->contour_count++] = (uint32_t)(base + ends[i]);
+        out->point_count += npoints;
+        free(flags);
+        free(ends);
+        return 1;
+    }
+
+    /* Composite glyph. Components are recursively expanded into one outline. */
+    {
+        uint16_t flags = 0;
+        do {
+            if (begin + pos + 4 > end) return 0;
+            flags = rd16(f->data + begin + pos);
+            uint16_t component_glyph = rd16(f->data + begin + pos + 2);
+            pos += 4;
+
+            int arg1, arg2;
+            if (flags & 0x0001) { /* ARG_1_AND_2_ARE_WORDS */
+                if (begin + pos + 4 > end) return 0;
+                if (flags & 0x0002) {
+                    arg1 = rds16(f->data + begin + pos);
+                    arg2 = rds16(f->data + begin + pos + 2);
+                } else {
+                    arg1 = rd16(f->data + begin + pos);
+                    arg2 = rd16(f->data + begin + pos + 2);
+                }
+                pos += 4;
+            } else {
+                if (begin + pos + 2 > end) return 0;
+                if (flags & 0x0002) {
+                    arg1 = (int8_t)f->data[begin + pos];
+                    arg2 = (int8_t)f->data[begin + pos + 1];
+                } else {
+                    arg1 = f->data[begin + pos];
+                    arg2 = f->data[begin + pos + 1];
+                }
+                pos += 2;
+            }
+
+            float a = 1.0f, b = 0.0f, c = 0.0f, d = 1.0f;
+            if (flags & 0x0008) {
+                if (begin + pos + 2 > end) return 0;
+                a = d = (float)rds16(f->data + begin + pos) / 16384.0f;
+                pos += 2;
+            } else if (flags & 0x0040) {
+                if (begin + pos + 4 > end) return 0;
+                a = (float)rds16(f->data + begin + pos) / 16384.0f;
+                d = (float)rds16(f->data + begin + pos + 2) / 16384.0f;
+                pos += 4;
+            } else if (flags & 0x0080) {
+                if (begin + pos + 8 > end) return 0;
+                a = (float)rds16(f->data + begin + pos) / 16384.0f;
+                b = (float)rds16(f->data + begin + pos + 2) / 16384.0f;
+                c = (float)rds16(f->data + begin + pos + 4) / 16384.0f;
+                d = (float)rds16(f->data + begin + pos + 6) / 16384.0f;
+                pos += 8;
+            }
+
+            Outline part = {0};
+            if (!load_outline(f, component_glyph, &part, depth + 1)) {
+                outline_free(&part);
+                return 0;
+            }
+
+            size_t base = out->point_count;
+            if (!reserve_points(out, base + part.point_count) ||
+                !reserve_ends(out, out->contour_count + part.contour_count)) {
+                outline_free(&part);
+                return 0;
+            }
+
+            for (size_t i = 0; i < part.point_count; ++i) {
+                float x = part.points[i].x;
+                float y = part.points[i].y;
+                out->points[base + i].x = a * x + c * y;
+                out->points[base + i].y = b * x + d * y;
+                out->on_curve[base + i] = part.on_curve[i];
+            }
+
+            float tx = 0.0f, ty = 0.0f;
+            if (flags & 0x0002) { /* arguments are XY offsets */
+                tx = (float)arg1;
+                ty = (float)arg2;
+                if (flags & 0x0800) { /* SCALED_COMPONENT_OFFSET */
+                    float ox = tx;
+                    float oy = ty;
+                    tx = a * ox + c * oy;
+                    ty = b * ox + d * oy;
+                }
+                if (flags & 0x0004) { /* ROUND_XY_TO_GRID */
+                    tx = roundf(tx);
+                    ty = roundf(ty);
+                }
+            } else {
+                /* Point-to-point attachment. */
+                if ((size_t)arg1 >= base || (size_t)arg2 >= part.point_count) {
+                    outline_free(&part);
+                    return 0;
+                }
+                tx = out->points[arg1].x - out->points[base + (size_t)arg2].x;
+                ty = out->points[arg1].y - out->points[base + (size_t)arg2].y;
+            }
+
+            for (size_t i = 0; i < part.point_count; ++i) {
+                out->points[base + i].x += tx;
+                out->points[base + i].y += ty;
+            }
+            for (size_t i = 0; i < part.contour_count; ++i)
+                out->ends[out->contour_count++] = (uint32_t)(base + part.ends[i]);
+            out->point_count += part.point_count;
+            outline_free(&part);
+
+        } while (flags & 0x0020); /* MORE_COMPONENTS */
+
+        if (flags & 0x0100) { /* WE_HAVE_INSTRUCTIONS */
+            if (begin + pos + 2 > end) return 0;
+            uint16_t n = rd16(f->data + begin + pos);
+            pos += 2;
+            if (begin + pos + n > end) return 0;
+        }
+    }
+    return 1;
+}
+
+/* ------------------------------ cmap ----------------------------------- */
+
+static int setup_cmap(Font *f)
+{
+    if (!f->cmap.len || f->cmap.len < 4) return 0;
+    const unsigned char *p = f->data + f->cmap.off;
+    uint16_t n = rd16(p + 2);
+    if (4u + (uint32_t)n * 8u > f->cmap.len) return 0;
+
+    /* First suitable Unicode format 12, then keep format 4 as fallback. */
+    for (uint16_t i = 0; i < n; ++i) {
+        const unsigned char *r = p + 4 + (uint32_t)i * 8;
+        uint16_t platform = rd16(r);
+        uint16_t encoding = rd16(r + 2);
+        uint32_t rel = rd32(r + 4);
+        if (platform != 0 && !(platform == 3 && (encoding == 1 || encoding == 10)))
+            continue;
+        if (rel > f->cmap.len - 2) continue;
+
+        uint32_t sub = f->cmap.off + rel;
+        uint16_t format = rd16(f->data + sub);
+        if (format == 12 && !f->cmap12 && range_ok(f, sub, 16)) {
+            uint32_t len = rd32(f->data + sub + 4);
+            if (len >= 16 && range_ok(f, sub, len)) {
+                uint32_t groups = rd32(f->data + sub + 12);
+                if (groups <= (len - 16) / 12) {
+                    f->cmap12 = sub;
+                    f->cmap12_len = len;
+                }
+            }
+        } else if (format == 4 && !f->cmap4 && range_ok(f, sub, 8)) {
+            uint16_t len = rd16(f->data + sub + 2);
+            if (len >= 16 && range_ok(f, sub, len)) {
+                uint16_t seg_count_x2 = rd16(f->data + sub + 6);
+                uint32_t seg_count = seg_count_x2 / 2;
+                /* endCode, reservedPad, startCode, idDelta, idRangeOffset */
+                if (seg_count && 16u + seg_count * 8u <= len) {
+                    f->cmap4 = sub;
+                    f->cmap4_len = len;
+                }
+            }
+        }
+    }
+    return f->cmap12 || f->cmap4;
+}
+
+static uint16_t cmap_lookup(const Font *f, uint32_t cp)
+{
+    if (f->cmap12 && cp <= 0x10FFFF) {
+        const unsigned char *p = f->data + f->cmap12;
+        uint32_t n = rd32(p + 12);
+        uint32_t lo = 0, hi = n;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2;
+            const unsigned char *g = p + 16 + mid * 12;
+            uint32_t first = rd32(g);
+            uint32_t last = rd32(g + 4);
+            if (cp < first) hi = mid;
+            else if (cp > last) lo = mid + 1;
+            else {
+                uint32_t id = rd32(g + 8) + (cp - first);
+                return id < f->num_glyphs ? (uint16_t)id : 0;
+            }
+        }
+    }
+
+    if (f->cmap4 && cp <= 0xFFFF) {
+        const unsigned char *p = f->data + f->cmap4;
+        uint16_t seg_count = rd16(p + 6) / 2;
+        if (!seg_count) return 0;
+        uint32_t end_pos = f->cmap4 + 14;
+        uint32_t start_pos = end_pos + (uint32_t)seg_count * 2 + 2;
+        uint32_t delta_pos = start_pos + (uint32_t)seg_count * 2;
+        uint32_t range_pos = delta_pos + (uint32_t)seg_count * 2;
+        for (uint16_t i = 0; i < seg_count; ++i) {
+            uint16_t end = rd16(f->data + end_pos + (uint32_t)i * 2);
+            if (cp > end) continue;
+            uint16_t start = rd16(f->data + start_pos + (uint32_t)i * 2);
+            if (cp < start) return 0;
+            int16_t delta = rds16(f->data + delta_pos + (uint32_t)i * 2);
+            uint16_t ro = rd16(f->data + range_pos + (uint32_t)i * 2);
+            uint16_t id;
+            if (!ro) {
+                id = (uint16_t)(cp + delta);
+            } else {
+                uint32_t word = range_pos + (uint32_t)i * 2;
+                uint32_t at = word + ro + 2u * (cp - start);
+                if (at + 2 > f->cmap4 + f->cmap4_len) return 0;
+                id = rd16(f->data + at);
+                if (id) id = (uint16_t)(id + delta);
+            }
+            return id < f->num_glyphs ? id : 0;
+        }
+    }
+    return 0;
+}
+
+/* ------------------------- metrics and kerning ------------------------- */
+
+static int glyph_advance(const Font *f, uint16_t glyph)
+{
+    if (glyph >= f->num_glyphs || !f->num_hmetrics) return 0;
+    uint32_t pos;
+    if (glyph < f->num_hmetrics) {
+        pos = f->hmtx.off + (uint32_t)glyph * 4;
+    } else {
+        pos = f->hmtx.off + (uint32_t)(f->num_hmetrics - 1) * 4;
+    }
+    if (!range_ok(f, pos, 2)) return 0;
+    return (int)floorf((float)rd16(f->data + pos) * f->scale + 0.5f);
+}
+
+static int kern_value(const Font *f, uint16_t left, uint16_t right)
+{
+    if (!f->kern.len || f->kern.len < 4) return 0;
+    const unsigned char *base = f->data + f->kern.off;
+    uint16_t tables = rd16(base + 2);
+    uint32_t pos = 4;
+
+    for (uint16_t t = 0; t < tables; ++t) {
+        if (pos + 6 > f->kern.len) break;
+        const unsigned char *s = base + pos;
+        uint16_t length = rd16(s + 2);
+        uint16_t coverage = rd16(s + 4);
+        if (length < 6 || pos + length > f->kern.len) break;
+
+        if ((coverage >> 8) == 0 && (coverage & 1) && length >= 14) {
+            uint16_t pairs = rd16(s + 6);
+            uint32_t pair_pos = pos + 14;
+            if (pair_pos + (uint32_t)pairs * 6 <= pos + length) {
+                uint32_t key = ((uint32_t)left << 16) | right;
+                uint32_t lo = 0, hi = pairs;
+                while (lo < hi) {
+                    uint32_t mid = lo + (hi - lo) / 2;
+                    const unsigned char *r = base + pair_pos + mid * 6;
+                    uint32_t k = ((uint32_t)rd16(r) << 16) | rd16(r + 2);
+                    if (key < k) hi = mid;
+                    else if (key > k) lo = mid + 1;
+                    else return (int)floorf((float)rds16(r + 4) * f->scale + 0.5f);
+                }
+            }
+        }
+        pos += length;
+    }
+    return 0;
+}
+
+/* -------------------------- glyph rasterizer --------------------------- */
+
+static int hit_compare(const void *a, const void *b)
+{
+    float x = ((const Hit *)a)->x;
+    float y = ((const Hit *)b)->x;
+    return (x > y) - (x < y);
+}
+
+static void fill_span(uint8_t *coverage, int width, float x0, float x1)
+{
+    if (x1 < x0) { float t = x0; x0 = x1; x1 = t; }
+    int first = (int)ceilf(x0 * 4.0f - 0.5f);
+    int last  = (int)ceilf(x1 * 4.0f - 0.5f); /* exclusive */
+    if (first < 0) first = 0;
+    if (last > width * 4) last = width * 4;
+    for (int k = first; k < last; ++k)
+        ++coverage[k / 4];
+}
+
+static int rasterize_edges(const EdgeList *edges,
+                           uint8_t **out_pixels,
+                           int *out_w, int *out_h,
+                           int *out_left, int *out_top)
+{
+    *out_pixels = NULL;
+    *out_w = *out_h = *out_left = *out_top = 0;
+    if (!edges->count) return 1;
+
+    float minx = edges->v[0].x0, maxx = minx;
+    float miny = edges->v[0].y0, maxy = miny;
+    for (size_t i = 0; i < edges->count; ++i) {
+        const Edge *e = &edges->v[i];
+        if (e->x0 < minx) minx = e->x0;
+        if (e->x1 < minx) minx = e->x1;
+        if (e->x0 > maxx) maxx = e->x0;
+        if (e->x1 > maxx) maxx = e->x1;
+        if (e->y0 < miny) miny = e->y0;
+        if (e->y1 < miny) miny = e->y1;
+        if (e->y0 > maxy) maxy = e->y0;
+        if (e->y1 > maxy) maxy = e->y1;
+    }
+
+    int left = (int)floorf(minx);
+    int top = (int)floorf(miny);
+    int right = (int)ceilf(maxx);
+    int bottom = (int)ceilf(maxy);
+    int width = right - left;
+    int height = bottom - top;
+    if (width <= 0 || height <= 0) return 1;
+    if (width > 2048 || height > 2048 ||
+        (size_t)width > SIZE_MAX / (size_t)height)
+        return 0;
+
+    uint8_t *bitmap = (uint8_t *)calloc((size_t)width * height, 1);
+    uint8_t *coverage = (uint8_t *)malloc((size_t)width);
+    Hit *hits = (Hit *)malloc(edges->count * sizeof(*hits));
+    if (!bitmap || !coverage || !hits) {
+        free(bitmap); free(coverage); free(hits);
+        return 0;
+    }
+
+    for (int y = 0; y < height; ++y) {
+        memset(coverage, 0, (size_t)width);
+
+        for (int sy = 0; sy < 4; ++sy) {
+            float scan_y = (float)(top + y) + ((float)sy + 0.5f) * 0.25f;
+            size_t n = 0;
+
+            for (size_t i = 0; i < edges->count; ++i) {
+                const Edge *e = &edges->v[i];
+                int up = (e->y0 <= scan_y && e->y1 > scan_y);
+                int down = (e->y1 <= scan_y && e->y0 > scan_y);
+                if (!up && !down) continue;
+                float x = e->x0 + (scan_y - e->y0) *
+                          (e->x1 - e->x0) / (e->y1 - e->y0);
+                hits[n++] = (Hit){x - (float)left, up ? 1 : -1};
+            }
+
+            qsort(hits, n, sizeof(*hits), hit_compare);
+            int winding = 0;
+            float previous_x = 0.0f;
+            size_t i = 0;
+            while (i < n) {
+                float x = hits[i].x;
+                if (winding != 0)
+                    fill_span(coverage, width, previous_x, x);
+                int delta = 0;
+                do { delta += hits[i++].winding; }
+                while (i < n && fabsf(hits[i].x - x) < 0.0001f);
+                winding += delta;
+                previous_x = x;
+            }
+        }
+
+        for (int x = 0; x < width; ++x)
+            bitmap[(size_t)y * width + x] =
+                (uint8_t)(((unsigned int)coverage[x] * 255u + 8u) / 16u);
+    }
+
+    free(coverage);
+    free(hits);
+    *out_pixels = bitmap;
+    *out_w = width;
+    *out_h = height;
+    *out_left = left;
+    *out_top = top;
+    return 1;
+}
+
+static GlyphCache *get_glyph(Font *f, uint16_t glyph)
+{
+    if (glyph >= f->num_glyphs) glyph = 0;
+    GlyphCache *cache = &f->cache[glyph];
+    if (cache->ready) return cache;
+
+    cache->advance = glyph_advance(f, glyph);
+
+    Outline outline = {0};
+    EdgeList edges = {0};
+    int ok = load_outline(f, glyph, &outline, 0) &&
+             outline_to_edges(f, &outline, &edges) &&
+             rasterize_edges(&edges, &cache->pixels,
+                             &cache->width, &cache->height,
+                             &cache->left, &cache->top);
+
+    outline_free(&outline);
+    free(edges.v);
+    if (!ok) {
+        free(cache->pixels);
+        memset(cache, 0, sizeof(*cache));
+        return NULL;
+    }
+    cache->ready = 1;
+    return cache;
+}
+
+/* --------------------------- UTF-8 decoder ----------------------------- */
+
+static const unsigned char *utf8_next(const unsigned char *s, uint32_t *cp)
+{
+    unsigned char a = s[0];
+    if (a < 0x80) { *cp = a; return s + 1; }
+
+    if (a >= 0xC2 && a <= 0xDF && s[1] && (s[1] & 0xC0) == 0x80) {
+        *cp = ((uint32_t)(a & 0x1F) << 6) | (s[1] & 0x3F);
+        return s + 2;
+    }
+    if (a >= 0xE0 && a <= 0xEF && s[1] && s[2] &&
+        (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80) {
+        uint32_t v = ((uint32_t)(a & 0x0F) << 12) |
+                     ((uint32_t)(s[1] & 0x3F) << 6) | (s[2] & 0x3F);
+        if (v >= 0x800 && !(v >= 0xD800 && v <= 0xDFFF)) {
+            *cp = v; return s + 3;
+        }
+    }
+    if (a >= 0xF0 && a <= 0xF4 && s[1] && s[2] && s[3] &&
+        (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80 &&
+        (s[3] & 0xC0) == 0x80) {
+        uint32_t v = ((uint32_t)(a & 7) << 18) |
+                     ((uint32_t)(s[1] & 0x3F) << 12) |
+                     ((uint32_t)(s[2] & 0x3F) << 6) | (s[3] & 0x3F);
+        if (v >= 0x10000 && v <= 0x10FFFF) {
+            *cp = v; return s + 4;
+        }
+    }
+    *cp = '?';
+    return s + 1;
+}
+
+/* ---------------------------- public API ------------------------------- */
+
+static void font_free(Font *f)
+{
+    if (!f) return;
+    if (f->cache) {
+        for (uint16_t i = 0; i < f->num_glyphs; ++i)
+            free(f->cache[i].pixels);
+    }
+    free(f->cache);
+    free(f->data);
+    free(f);
+}
+
+int display_init(struct display *d, uint32_t *pixels,
+                 int width, int height, int pitch)
+{
+    if (!d || !pixels || width <= 0 || height <= 0 ||
+        width > INT32_MAX / 4 || pitch < width * 4)
+        return -1;
+
+    memset(d, 0, sizeof(*d));
+    d->pixels = pixels;
+    d->width = width;
+    d->height = height;
+    d->pitch = pitch;
+    d->color = 0xFFFFFFFFu;
+    return 0;
+}
+
+int ttf_load(struct display *d, const char *filename, int pixel_height)
+{
+    if (!d || !filename || pixel_height <= 0 || pixel_height > 512)
+        return -1;
+
+    FILE *fp = fopen(filename, "rb");
+    if (!fp) return -1;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return -1; }
+    long file_size = ftell(fp);
+    if (file_size < 12 || fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp); return -1;
+    }
+
+    Font *f = (Font *)calloc(1, sizeof(*f));
+    if (!f) { fclose(fp); return -1; }
+    f->size = (size_t)file_size;
+    f->data = (unsigned char *)malloc(f->size);
+    if (!f->data || fread(f->data, 1, f->size, fp) != f->size) {
+        fclose(fp); font_free(f); return -1;
+    }
+    fclose(fp);
+
+    /* TrueType scaler type 0x00010000 or legacy 'true'. */
+    uint32_t scaler = rd32(f->data);
+    if (scaler != 0x00010000u && scaler != 0x74727565u) {
+        font_free(f); return -1;
+    }
+
+    f->head = find_table(f, 0x68656164u); /* head */
+    f->maxp = find_table(f, 0x6D617870u); /* maxp */
+    f->hhea = find_table(f, 0x68686561u); /* hhea */
+    f->hmtx = find_table(f, 0x686D7478u); /* hmtx */
+    f->loca = find_table(f, 0x6C6F6361u); /* loca */
+    f->glyf = find_table(f, 0x676C7966u); /* glyf */
+    f->cmap = find_table(f, 0x636D6170u); /* cmap */
+    f->kern = find_table(f, 0x6B65726Eu); /* kern, optional */
+
+    if (f->head.len < 54 || f->maxp.len < 6 || f->hhea.len < 36 ||
+        !f->hmtx.len || !f->loca.len || !f->glyf.len || !f->cmap.len) {
+        font_free(f); return -1;
+    }
+
+    f->units_per_em = rd16(f->data + f->head.off + 18);
+    f->loca_format = rds16(f->data + f->head.off + 50);
+    f->num_glyphs = rd16(f->data + f->maxp.off + 4);
+    f->ascender = rds16(f->data + f->hhea.off + 4);
+    f->descender = rds16(f->data + f->hhea.off + 6);
+    f->line_gap = rds16(f->data + f->hhea.off + 8);
+    f->num_hmetrics = rd16(f->data + f->hhea.off + 34);
+
+    if (!f->units_per_em || !f->num_glyphs || !f->num_hmetrics ||
+        f->num_hmetrics > f->num_glyphs ||
+        (f->loca_format != 0 && f->loca_format != 1) ||
+        f->loca.len < (uint32_t)(f->num_glyphs + 1) *
+                      (f->loca_format ? 4u : 2u) ||
+        f->hmtx.len < (uint32_t)f->num_hmetrics * 4u) {
+        font_free(f); return -1;
+    }
+
+    f->scale = (float)pixel_height / (float)f->units_per_em;
+    f->ascent_px = (int)ceilf((float)f->ascender * f->scale);
+    f->line_height_px = (int)ceilf(
+        ((float)f->ascender - (float)f->descender + (float)f->line_gap) * f->scale);
+    if (f->line_height_px <= 0) f->line_height_px = pixel_height;
+
+    if (!setup_cmap(f)) { font_free(f); return -1; }
+
+    f->cache = (GlyphCache *)calloc(f->num_glyphs, sizeof(*f->cache));
+    if (!f->cache) { font_free(f); return -1; }
+
+    Font *old = (Font *)d->font;
+    d->font = f;
+    font_free(old);
+    return 0;
+}
+
+void setcolor(struct display *d, uint32_t color)
+{
+    if (d) d->color = color;
+}
+
+void cls(struct display *d, uint32_t color)
+{
+    if (!d || !d->pixels) return;
+    for (int y = 0; y < d->height; ++y) {
+        uint32_t *row = (uint32_t *)((unsigned char *)d->pixels +
+                                     (size_t)y * (size_t)d->pitch);
+        for (int x = 0; x < d->width; ++x) row[x] = color;
+    }
+}
+
+static void blend_pixel(struct display *d, int x, int y, uint8_t coverage)
+{
+    if (!coverage || x < 0 || y < 0 || x >= d->width || y >= d->height)
+        return;
+
+    uint32_t *dst = (uint32_t *)((unsigned char *)d->pixels +
+                       (size_t)y * (size_t)d->pitch) + x;
+    uint32_t src = d->color;
+    unsigned int sa = ((src >> 24) & 255u) * coverage / 255u;
+    unsigned int inv = 255u - sa;
+    unsigned int dr = (*dst >> 16) & 255u;
+    unsigned int dg = (*dst >> 8) & 255u;
+    unsigned int db = *dst & 255u;
+    unsigned int sr = (src >> 16) & 255u;
+    unsigned int sg = (src >> 8) & 255u;
+    unsigned int sb = src & 255u;
+    unsigned int r = (sr * sa + dr * inv + 127u) / 255u;
+    unsigned int g = (sg * sa + dg * inv + 127u) / 255u;
+    unsigned int b = (sb * sa + db * inv + 127u) / 255u;
+    *dst = 0xFF000000u | (r << 16) | (g << 8) | b;
+}
+
+void printxy(struct display *d, int x, int y, const char *text)
+{
+    if (!d || !d->font || !d->pixels || !text) return;
+    Font *f = (Font *)d->font;
+    int pen_x = x;
+    int baseline = y + f->ascent_px;
+    uint16_t previous = 0;
+
+    const unsigned char *s = (const unsigned char *)text;
+    while (*s) {
+        uint32_t cp;
+        s = utf8_next(s, &cp);
+
+        if (cp == '\r') continue;
+        if (cp == '\n') {
+            pen_x = x;
+            baseline += f->line_height_px;
+            previous = 0;
+            continue;
+        }
+        if (cp == '\t') {
+            uint16_t space = cmap_lookup(f, ' ');
+            GlyphCache *sp = get_glyph(f, space);
+            pen_x += sp ? sp->advance * 4 : 16;
+            previous = 0;
+            continue;
+        }
+
+        uint16_t glyph = cmap_lookup(f, cp);
+        if (!glyph && cp != 0) glyph = cmap_lookup(f, '?');
+        GlyphCache *g = get_glyph(f, glyph);
+        if (!g) continue;
+
+        if (previous && glyph)
+            pen_x += kern_value(f, previous, glyph);
+
+        for (int gy = 0; gy < g->height; ++gy) {
+            int dst_y = baseline + g->top + gy;
+            if (dst_y < 0 || dst_y >= d->height) continue;
+            const uint8_t *row = g->pixels + (size_t)gy * g->width;
+            for (int gx = 0; gx < g->width; ++gx) {
+                int dst_x = pen_x + g->left + gx;
+                if (dst_x >= 0 && dst_x < d->width)
+                    blend_pixel(d, dst_x, dst_y, row[gx]);
+            }
+        }
+
+        pen_x += g->advance;
+        previous = glyph;
+    }
+}
+
+void display_destroy(struct display *d)
+{
+    if (!d) return;
+    font_free((Font *)d->font);
+    d->font = NULL;
+}
+
+/* Optional convenience: return the width of a UTF-8 string in pixels. */
+int text_width(struct display *d, const char *text)
+{
+    if (!d || !d->font || !text) return 0;
+    Font *f = (Font *)d->font;
+    int width = 0, line_width = 0;
+    uint16_t previous = 0;
+    const unsigned char *s = (const unsigned char *)text;
+    while (*s) {
+        uint32_t cp;
+        s = utf8_next(s, &cp);
+        if (cp == '\n') {
+            if (line_width > width) width = line_width;
+            line_width = 0;
+            previous = 0;
+            continue;
+        }
+        uint16_t glyph = cmap_lookup(f, cp);
+        if (!glyph && cp != 0) glyph = cmap_lookup(f, '?');
+        GlyphCache *g = get_glyph(f, glyph);
+        if (!g) continue;
+        if (previous && glyph) line_width += kern_value(f, previous, glyph);
+        line_width += g->advance;
+        previous = glyph;
+    }
+    return line_width > width ? line_width : width;
+}
